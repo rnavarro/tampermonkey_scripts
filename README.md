@@ -46,9 +46,9 @@ Results are read from the **currently loaded** DOM. AliExpress lazy-loads and pa
 
 Adds three floating buttons (bottom-left) to AliExpress **product** pages (`aliexpress.com`/`.us` `/item/*`):
 
-- **📋 Copy product** copies the product as Markdown, ready to paste into a chat: price, promo, sold count, rating, shipping, returns, seller, every variant with its price and stock, specs, and the full description text plus its image URLs.
+- **📋 Copy product** copies the product as Markdown, ready to paste into a chat: price, promo, coupons, sold count, rating, shipping, returns, seller, every variant with its price and stock, specs, and the full description text plus its image URLs.
 - **{ } JSON** copies the same fields as structured JSON, plus the full image gallery and video URL.
-- **🐞 Debug** copies a report of which fields are missing and the shape (key names and types, no values) of the modules they come from.
+- **🐞 Debug** copies a report of which fields are missing and the shape (key names and types, no values) of the modules they come from. It also names any page section the script doesn't recognise.
 
 Nothing is scraped from the DOM: class names are build hashes, and the DOM only shows the selected variant. The script reads the product payload the page already holds in React (`#root._reactRootContainer`, walking to the context value that has `data.GLOBAL_DATA`). The selected variant and shipping come from the live state, so pick the variant you want before clicking. The description is a separate document, fetched from `DESC.pcDescUrl`.
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Product Exporter
 // @namespace    rnavarro.aliexpress.product
-// @version      1.0
+// @version      1.1
 // @description  Copy an AliExpress product page (price, variants, shipping, specs, seller, description) as Markdown for pasting into a chat, or as JSON
 // @author       rnavarro
 // @match        https://www.aliexpress.com/item/*
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0';
+  const VERSION = '1.1';
   // Together these must stay under the ~5 s a click keeps clipboard permission.
   const DESC_TIMEOUT_MS = 3000;
   const SHIPPING_WAIT_MS = 1200;
@@ -101,6 +101,11 @@
         if (n.nodeType === 3) { out += n.nodeValue.replace(/\s+/g, ' '); return; }
         if (n.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(n.tagName)) return;
         if (n.tagName === 'BR') { out += '\n'; return; }
+        if (n.tagName === 'IMG') {                 // a picture separates text, a small icon doesn't
+          const w = parseInt(n.getAttribute('width'), 10);
+          if (w > 0 && w < 50) out += ' '; else br();
+          return;
+        }
         const isCell = /^T[DH]$/.test(n.tagName);
         // Sellers often wrap the whole description in a one-cell table; that is layout, not data.
         const layoutCell = isCell && (n.parentNode.children.length === 1 || !!n.querySelector('table'));
@@ -208,6 +213,11 @@
     });
   }
 
+  function parseCoupons(state) {
+    const block = state.adjustModel?.couponBlock || state.data.COUPON_BLOCK_PC;
+    return [...new Set(arr(block?.upperCouponBlockViewList).map(c => stripHtml(c?.text)).filter(Boolean))];
+  }
+
   function parseProduct(state) {
     const d = state.data;
     const g = globalData(d);
@@ -224,6 +234,7 @@
       rating: rating.rating ? String(rating.rating) : null,
       reviewCount: rating.totalValidNum ?? null,
       promo: stripHtml((state.adjustModel?.interestPoints || d.INTEREST_POINTS)?.content) || null,
+      coupons: parseCoupons(state),
       returns: clean(d.AFTER_SALE_SERVICE_BLOCK?.title) || null,
       variants: parseVariants(state),
       shipping: parseShipping(state),
@@ -273,6 +284,7 @@
     else if (p.variants.length) add('Price', 'no variant selected, see table');
     if (sel && p.variants.length === 1) add('Stock', sel.available ? sel.stock : 'unavailable');
     add('Promo', p.promo);
+    add('Coupons', p.coupons.join('; '));
     add('Sold', p.sold?.replace(/\s*sold$/i, ''));
     add('Rating', p.reviewCount ? `${p.rating || '?'} (${p.reviewCount} reviews)` : (p.reviewCount === 0 ? 'no reviews yet' : p.rating));
     if (p.shipping.length === 1) add('Shipping', shippingLine(p.shipping[0]));
@@ -326,6 +338,13 @@
     return v === null ? 'null' : typeof v;
   }
 
+  // Modules that are either exported or known to hold nothing worth exporting. Anything else gets
+  // named in the report, so a new kind of page section doesn't go unnoticed.
+  const KNOWN_MODULES = new Set(('POPUP HEADER_IMAGE_PC PC_RATING QUANTITY_PC INTEREST_POINTS PRICE_EXTEND SHIPPING DESC ' +
+    'TRAFFIC_IDENTIFY AFTER_SALE_SERVICE_BLOCK PRODUCT_PROP_PC SUSTAINABILITY_SERVICE_BLOCK GLOBAL_DATA PRICE ' +
+    'SELLING_POINT_PC WISHLIST SHOP_CARD_PC RECOMMEND_PC BOTTOM_BAR_PC MIND PRODUCT_TITLE ' +
+    'PERSONAL_INFORMATION_SECURITY INSTALLMENT COUPON_BLOCK_PC SKU DELIVERY_GUARANTEE_SERVICE').split(' '));
+
   async function debugReport() {
     const lines = ['=== AliExpress Product Exporter: DEBUG ===', 'exporter version: ' + VERSION,
       'URL: ' + location.origin + location.pathname];
@@ -347,20 +366,24 @@
       ['name on every option', p.variants.every(v => v.options.every(o => !/^\d+$/.test(o.name))), 'SKU'],
       ['shipping', p.shipping.length, 'SHIPPING'],
       ['shipping cost', p.shipping.every(s => s.cost), 'SHIPPING'],
+      ['coupons', !state.data.COUPON_BLOCK_PC || p.coupons.length, 'COUPON_BLOCK_PC'],
+      ['coupon prices (not supported yet)', !Object.values(state.data.PRICE?.skuIdStrPriceInfoMap || {}).some(x => x?.couponPrice), 'PRICE'],
       ['specs', p.specs.length, 'PRODUCT_PROP_PC'],
       ['seller', p.seller.name, 'SHOP_CARD_PC'],
       ['images', p.images.length, 'HEADER_IMAGE_PC'],
       ['description', !p.description.error, 'DESC']
     ];
     const missing = checks.filter(c => !c[1]);
+    const unknown = Object.keys(state.data).filter(k => !KNOWN_MODULES.has(k));
     lines.push('context keys: ' + Object.keys(state).join(', '));
     lines.push('modules: ' + Object.keys(state.data).join(', '));
     lines.push(`counts: ${p.variants.length} variants, ${p.shipping.length} shipping, ${p.specs.length} specs, ` +
       `${p.description.text.length} description chars, ${p.description.images.length} description images`);
     lines.push('missing: ' + (missing.map(c => c[0]).join(', ') || 'nothing'));
+    lines.push('unrecognised modules: ' + (unknown.join(', ') || 'none'));
     if (p.description.error) lines.push('description error: ' + p.description.error);
-    [...new Set(missing.map(c => c[2]))].forEach(m => lines.push('', `--- ${m} shape ---`, shape(state.data[m], 5)));
-    return { text: lines.join('\n'), flagged: missing.length };
+    [...new Set([...missing.map(c => c[2]), ...unknown])].forEach(m => lines.push('', `--- ${m} shape ---`, shape(state.data[m], 5)));
+    return { text: lines.join('\n'), flagged: missing.length + unknown.length };
   }
 
   // ---- clipboard + UI (shared shape with the other exporters) ----------------
@@ -408,7 +431,7 @@
     const r = await debugReport();
     const ok = await copyText(r.text);
     console.log(r.text);
-    toast(ok ? `Debug copied, ${r.flagged} missing` : 'Debug printed to console (clipboard blocked)', !ok);
+    toast(ok ? `Debug copied, ${r.flagged} flagged` : 'Debug printed to console (clipboard blocked)', !ok);
   }
 
   function makeBtn(id, label, cb, left, bg) {
