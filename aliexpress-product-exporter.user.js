@@ -101,12 +101,15 @@
         if (n.nodeType === 3) { out += n.nodeValue.replace(/\s+/g, ' '); return; }
         if (n.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(n.tagName)) return;
         if (n.tagName === 'BR') { out += '\n'; return; }
-        const block = BLOCK.test(n.tagName);
+        const isCell = /^T[DH]$/.test(n.tagName);
+        // Sellers often wrap the whole description in a one-cell table; that is layout, not data.
+        const layoutCell = isCell && (n.parentNode.children.length === 1 || !!n.querySelector('table'));
+        const block = layoutCell || BLOCK.test(n.tagName);
         if (block) br();
         if (n.tagName === 'LI') out += '- ';
-        if (/^T[DH]$/.test(n.tagName)) {
+        if (isCell && !layoutCell) {
           if (n.previousElementSibling) out += ' | ';
-          out += clean(n.textContent);
+          out += htmlToText(n).replace(/\n/g, ' ');
           return;
         }
         walk(n);
@@ -183,7 +186,9 @@
     const live = state.adjustModel;
     let list = live ? arr(live.freightList) : arr(state.data.SHIPPING?.originalLayoutResultList);
     // The page itself keeps showing selectedFreight while the list is being refreshed.
-    if (!list.length && live?.selectedFreight) list = [live.selectedFreight];
+    // It may still be the quote for the previous variant, so mark it.
+    const stale = !list.length && !!live?.selectedFreight;
+    if (stale) list = [live.selectedFreight];
     const chosen = live?.selectedFreight?.bizData?.deliveryOptionCode || state.data.SHIPPING?.selectedDeliveryOptionCode;
     const layoutText = (rows) => arr(rows).map(r => arr(r).map(c => stripHtml(c?.content)).filter(Boolean).join(' ')).filter(Boolean);
     return list.map(o => {
@@ -197,7 +202,8 @@
         daysMax: b.deliveryDayMax ?? null,
         shipsFrom: b.shipFrom || null,
         summary: [...layoutText(o?.titleLayout), ...layoutText(o?.contentLayout)].join('; ') || null,
-        selected: !!b.deliveryOptionCode && b.deliveryOptionCode === chosen
+        selected: !!b.deliveryOptionCode && b.deliveryOptionCode === chosen,
+        stale
       };
     });
   }
@@ -254,7 +260,8 @@
       [eta && `arrives ${eta}`, days && `(${days})`].filter(Boolean).join(' '),
       s.shipsFrom && `ships from ${s.shipsFrom}`
     ].filter(Boolean);
-    return parts.join(', ') || s.summary || 'details unavailable';
+    return (parts.join(', ') || s.summary || 'details unavailable') +
+      (s.stale ? ' (page was still updating, may be for the previously selected variant)' : '');
   }
 
   function toMarkdown(p) {
