@@ -42,6 +42,20 @@ These cards carry **no stable class names** (class-less `<div>`s with inline sty
 
 Results are read from the **currently loaded** DOM. AliExpress lazy-loads and paginates the grid, so scroll to bring the products you want into the page (and page through, if needed) before clicking — the exporter captures whatever cards are present at click time.
 
+### `aliexpress-product-exporter.user.js`
+
+Adds three floating buttons (bottom-left) to AliExpress **product** pages (`aliexpress.com`/`.us` `/item/*`):
+
+- **📋 Copy product** copies the product as Markdown, ready to paste into a chat: price, promo, sold count, rating, shipping, returns, seller, every variant with its price and stock, specs, and the full description text plus its image URLs.
+- **{ } JSON** copies the same fields as structured JSON, plus the full image gallery and video URL.
+- **🐞 Debug** copies a report of which fields are missing and the shape (key names and types, no values) of the modules they come from.
+
+Nothing is scraped from the DOM: class names are build hashes, and the DOM only shows the selected variant. The script reads the product payload the page already holds in React (`#root._reactRootContainer`, walking to the context value that has `data.GLOBAL_DATA`). The selected variant and shipping come from the live state, so pick the variant you want before clicking. The description is a separate document, fetched from `DESC.pcDescUrl`.
+
+- **Variant ids:** use only the `*Str` fields. The numeric ids are above 2^53, so JavaScript rounds them onto a neighbouring variant with a different price.
+- **Privacy:** the raw payload also contains the buyer id, ship-to city and session tokens. Output is built from an explicit field list; never copy the payload wholesale. HAR captures of these pages hold the same data and must not be committed.
+- **Not included:** review text, only the rating and review count.
+
 ## Building a new script
 
 Every scraper here is built the same way: dump the live DOM, design selectors against real markup, then bake a **🐞 Debug** button into the script so future breakage self-reports.
