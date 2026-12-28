@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Product Exporter
 // @namespace    rnavarro.aliexpress.product
-// @version      1.1
+// @version      1.2
 // @description  Copy an AliExpress product page (price, variants, shipping, specs, seller, description) as Markdown for pasting into a chat, or as JSON
 // @author       rnavarro
 // @match        https://www.aliexpress.com/item/*
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.1';
+  const VERSION = '1.2';
   // Together these must stay under the ~5 s a click keeps clipboard permission.
   const DESC_TIMEOUT_MS = 3000;
   const SHIPPING_WAIT_MS = 1200;
@@ -149,18 +149,21 @@
   }
 
   // ---- parsing -------------------------------------------------------------
-  // "14:10;5:361386" → [{ name: 'Color', value: 'only FC200' }, …]
+  // "14:10;5:361386" → { options: [{ name: 'Color', value: 'only FC200' }, …], image }
   function variantOptions(path, properties) {
-    return String(path || '').split(';').filter(Boolean).map(pair => {
+    let image = null;
+    const options = String(path || '').split(';').filter(Boolean).map(pair => {
       const [pid, vid] = pair.split('#')[0].split(':');
       const prop = properties.find(p => String(p.skuPropertyId) === pid);
       const val = arr(prop?.skuPropertyValues).find(v => String(v.propertyValueIdLong ?? v.propertyValueId) === vid);
+      image = image || absUrl(val?.skuPropertyImagePath);
       return {
         name: clean(prop?.skuPropertyName) || pid,
         // propertyValueName is the stock colour ("Red"); the display name is what the seller typed
         value: clean(val?.propertyValueDisplayName || val?.propertyValueDefinitionName || val?.propertyValueName) || vid
       };
     });
+    return { options, image };
   }
 
   function parseVariants(state) {
@@ -176,7 +179,7 @@
       const selected = !!id && String(selectedId) === id;
       return {
         skuId: id,
-        options: variantOptions(p.path || p.skuAttr, arr(sku.skuProperties)),
+        ...variantOptions(p.path || p.skuAttr, arr(sku.skuProperties)),
         price: clean((selected && live?.skuCurrentPrice) || price.salePriceString || price.originalPrice?.formatedAmount) || null,
         listPrice: clean((selected && live?.skuOriginalPrice) || price.originalPrice?.formatedAmount) || null,
         discount: clean((selected && live?.skuDiscount) || price.discount) || null,
@@ -275,6 +278,19 @@
       (s.stale ? ' (page was still updating, may be for the previously selected variant)' : '');
   }
 
+  // One photo usually covers several variants (every size of one colour), so list each photo once,
+  // named by the options those variants have in common.
+  function variantPhotos(variants) {
+    const byImage = new Map();
+    variants.filter(v => v.image).forEach(v => byImage.set(v.image, [...(byImage.get(v.image) || []), v]));
+    return [...byImage].map(([url, vs]) => {
+      const shared = vs[0].options.map(o => o.value).filter((val, i) => vs.every(v => v.options[i]?.value === val));
+      return { url, name: shared.join(' / ') || vs.map(variantName).join(', ') };
+    });
+  }
+
+  const imageKey = (u) => u.split('?')[0];
+
   function toMarkdown(p) {
     const out = [`# ${p.title}`, '', p.url, ''];
     const add = (label, value) => { if (value) out.push(`- **${label}:** ${value}`); };
@@ -299,7 +315,6 @@
       ...s.stats.map(b => `${b.name.replace(/^#\s*/, '')}: ${b.value}`)
     ].filter(Boolean).join(', '));
     add('Manual', p.manual);
-    add('Main image', p.images[0]);
 
     if (p.shipping.length > 1) {
       out.push('', '## Shipping options', '');
@@ -311,6 +326,15 @@
       p.variants.forEach(v => out.push(
         `| ${cell(variantName(v))}${v.selected ? ' **(selected)**' : ''} | ${cell(v.price)} | ${cell(v.listPrice)} | ${v.available ? cell(v.stock) : 'unavailable'} |`));
     }
+    const photos = variantPhotos(p.variants);
+    if (photos.length) {
+      out.push('', 'Variant photos:');
+      photos.forEach(x => out.push(`- ${x.name}: ${x.url}`));
+    }
+    if (p.images.length) {
+      out.push('', `## Product images (${p.images.length})`, '');
+      p.images.forEach(u => out.push(`- ${u}`));
+    }
     if (p.specs.length) {
       out.push('', '## Specs', '');
       p.specs.forEach(x => out.push(`- ${x.name}: ${x.value}`));
@@ -318,9 +342,11 @@
     out.push('', '## Description', '');
     if (p.description.error) out.push(`_Description could not be loaded (${p.description.error})._`);
     else out.push(p.description.text || '_No text in the description._');
-    if (p.description.images.length) {
-      out.push('', `Description images (${p.description.images.length}, may contain specs):`);
-      p.description.images.forEach(u => out.push(`- ${u}`));
+    const listed = new Set(p.images.map(imageKey));
+    const descImages = p.description.images.filter(u => !listed.has(imageKey(u)));
+    if (descImages.length) {
+      out.push('', `Description images (${descImages.length} not listed above, may contain specs):`);
+      descImages.forEach(u => out.push(`- ${u}`));
     }
     return out.join('\n') + '\n';
   }
@@ -364,6 +390,7 @@
       ['variants', p.variants.length, 'SKU'],
       ['price on every variant', p.variants.every(v => v.price), 'PRICE'],
       ['name on every option', p.variants.every(v => v.options.every(o => !/^\d+$/.test(o.name))), 'SKU'],
+      ['variant photos', !state.data.SKU?.hasSkuImage || p.variants.some(v => v.image), 'SKU'],
       ['shipping', p.shipping.length, 'SHIPPING'],
       ['shipping cost', p.shipping.every(s => s.cost), 'SHIPPING'],
       ['coupons', !state.data.COUPON_BLOCK_PC || p.coupons.length, 'COUPON_BLOCK_PC'],
