@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         AliExpress Product Exporter
 // @namespace    rnavarro.aliexpress.product
-// @version      1.2
+// @version      1.3
 // @description  Copy an AliExpress product page (price, variants, shipping, specs, seller, description) as Markdown for pasting into a chat, or as JSON
 // @author       rnavarro
 // @match        https://www.aliexpress.com/item/*
+// @match        https://www.aliexpress.com/i/*
 // @match        https://www.aliexpress.us/item/*
+// @match        https://www.aliexpress.us/i/*
 // @grant        none
 // @run-at       document-idle
 // @downloadURL  https://raw.githubusercontent.com/rnavarro/tampermonkey_scripts/main/aliexpress-product-exporter.user.js
@@ -15,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2';
+  const VERSION = '1.3';
   // Together these must stay under the ~5 s a click keeps clipboard permission.
   const DESC_TIMEOUT_MS = 3000;
   const SHIPPING_WAIT_MS = 1200;
@@ -33,16 +35,30 @@
   // The payload also holds buyer id, ship-to city and session tokens. Output is built from an
   // explicit list of fields, and Debug prints key names and types only. Never dump it raw.
 
-  const urlItemId = () => location.pathname.match(/\/item\/(?:.*\/)?(\d+)\.html/)?.[1] || null;
+  const urlItemId = () => location.pathname.match(/\/(?:item|i)\/(?:.*\/)?(\d+)\.html?/)?.[1] || null;
   const globalData = (data) => data?.GLOBAL_DATA?.globalData || {};
   const arr = (v) => (Array.isArray(v) ? v : []);
 
   // ---- page state ----------------------------------------------------------
   // The loading skeleton uses the same context with only HEADER_IMAGE_PC in it, so a context
   // counts as ready only once GLOBAL_DATA is there.
+  function findRootFiber() {
+    const el = document.getElementById('root');
+    if (!el) return null;
+    const container = el._reactRootContainer;
+    if (container?._internalRoot?.current) return container._internalRoot.current;
+    if (container?.current) return container.current;
+    for (const k of Object.keys(el)) {
+      if (k.startsWith('__reactContainer$')) {
+        const fiber = el[k];
+        return fiber?.stateNode?.current || fiber;
+      }
+    }
+    return null;
+  }
+
   function findState() {
-    const container = document.getElementById('root')?._reactRootContainer;
-    const root = (container?._internalRoot || container)?.current;
+    const root = findRootFiber();
     const id = urlItemId();
     const stack = root ? [root] : [];
     let first = null, steps = 0;
@@ -74,8 +90,8 @@
   // After a variant or quantity change the page empties freightList and re-queries price and
   // shipping. Give that a moment so a quick click doesn't copy a half-updated product.
   async function settledState() {
+    let s = await waitForState(1200);
     const end = Date.now() + SHIPPING_WAIT_MS;
-    let s = findState();
     while (s?.adjustModel && !arr(s.adjustModel.freightList).length && Date.now() < end) {
       await sleep(150);
       s = findState();
@@ -172,7 +188,7 @@
     const prices = data.PRICE?.skuIdStrPriceInfoMap || {};
     const live = skuModel?.selectedSku;
     // With a live model, an empty selection really means nothing is picked.
-    const selectedId = skuModel ? live?.skuId : sku.selectedSkuIdStr;
+    const selectedId = live?.skuId || sku.selectedSkuIdStr;
     return arr(sku.skuPaths).map(p => {
       const id = p.skuIdStr;
       const price = prices[id] || {};
@@ -199,6 +215,16 @@
     if (stale) list = [live.selectedFreight];
     const chosen = live?.selectedFreight?.bizData?.deliveryOptionCode || state.data.SHIPPING?.selectedDeliveryOptionCode;
     const layoutText = (rows) => arr(rows).map(r => arr(r).map(c => stripHtml(c?.content)).filter(Boolean).join(' ')).filter(Boolean);
+    const layoutSummary = (o) => [...new Set([
+      ...layoutText(o?.titleLayout),
+      ...layoutText(o?.contentLayout),
+      ...layoutText(o?.unreachableLayout),
+      ...layoutText(o?.additionLayout),
+      ...layoutText(o?.tableTitleLayout),
+      ...layoutText(o?.tableHeadLayout),
+      ...layoutText(o?.tableContentLayout),
+      ...layoutText(o?.tableOthersLayout)
+    ])].join('; ') || null;
     return list.map(o => {
       const b = o?.bizData || {};
       return {
@@ -209,8 +235,9 @@
         daysMin: b.deliveryDayMin ?? null,
         daysMax: b.deliveryDayMax ?? null,
         shipsFrom: b.shipFrom || null,
-        summary: [...layoutText(o?.titleLayout), ...layoutText(o?.contentLayout)].join('; ') || null,
-        selected: !!b.deliveryOptionCode && b.deliveryOptionCode === chosen,
+        summary: layoutSummary(o),
+        unreachable: !!b.unreachable,
+        selected: b.deliveryOptionCode ? b.deliveryOptionCode === chosen : list.length === 1,
         stale
       };
     });
@@ -231,7 +258,7 @@
     return {
       title: clean(d.PRODUCT_TITLE?.text || g.subject),
       productId: id,
-      url: location.origin + '/item/' + id + '.html',
+      url: location.origin + (location.pathname.startsWith('/i/') ? '/i/' : '/item/') + id + '.html',
       currency: g.currencyCode || null,
       sold: clean(rating.otherText) || null,
       rating: rating.rating ? String(rating.rating) : null,
@@ -267,6 +294,10 @@
   }
 
   function shippingLine(s) {
+    const suffix = s.stale ? ' (page was still updating, may be for the previously selected variant)' : '';
+    if (s.unreachable) {
+      return `${s.summary || "cannot be shipped to this address"}${s.shipsFrom ? ` (ships from ${s.shipsFrom})` : ''}${suffix}`;
+    }
     const eta = s.etaFrom && s.etaTo && s.etaFrom !== s.etaTo ? `${s.etaFrom} to ${s.etaTo}` : (s.etaTo || s.etaFrom);
     const days = s.daysMin != null && s.daysMax != null ? `${s.daysMin}-${s.daysMax} days` : null;
     const parts = [
@@ -274,8 +305,8 @@
       [eta && `arrives ${eta}`, days && `(${days})`].filter(Boolean).join(' '),
       s.shipsFrom && `ships from ${s.shipsFrom}`
     ].filter(Boolean);
-    return (parts.join(', ') || s.summary || 'details unavailable') +
-      (s.stale ? ' (page was still updating, may be for the previously selected variant)' : '');
+    const base = parts.join(', ');
+    return (base && s.summary ? `${base} (${s.summary})` : base || s.summary || 'details unavailable') + suffix;
   }
 
   // One photo usually covers several variants (every size of one colour), so list each photo once,
