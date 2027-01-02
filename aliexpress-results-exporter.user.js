@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Results Exporter
 // @namespace    rnavarro.aliexpress.results
-// @version      1.2
+// @version      1.3
 // @description  Copy the visible AliExpress product results (store all-items / search grid) as TSV or JSON, with a debug dump for cards the parser can't classify
 // @author       rnavarro
 // @match        https://www.aliexpress.com/store/*
@@ -145,6 +145,34 @@
       '';
   }
 
+  // Card text includes trailing UI chrome (promo, shipping, rating and spec chips)
+  // after the real product title. Strip that tail without touching the title itself.
+  function cleanCardTitle(raw) {
+    // A "Save …" promo chip marks the start of the UI tail; drop everything after it.
+    let s = String(raw || '')
+      .replace(/\s*Save\s+(?:×|x\b|Lowest\s+price\s+in\s+90\s+days|with\s+no\s+interest|Extra\s+off\s+with\s+coins|(?:US\s*)?\$\s?[\d,.]+|\d+(?:\.\d+)?\s*%)[\s\S]*$/i, ' ')
+      .replace(/(?:US\s*)?\$\s?[\d,]+(?:\.\d+)?/gi, ' ')
+      .replace(/\d+(?:\.\d+)?\s*%(?:\s*off)?/gi, ' ')
+      .replace(/[\d.,]+\s*[KkMm]?\+?\s*sold/gi, ' ');
+    s = s
+      .replace(/Extra\s+off\s+with\s+coins/gi, ' ')
+      .replace(/See\s+preview/gi, ' ')
+      .replace(/Similar\s+items/gi, ' ')
+      .replace(/with\s+no\s+interest/gi, ' ');
+    // Rating chips such as 4.9(73) or 5(1.2K). Spec fragments (· Portable · Metal)
+    // sit beside the rating; only strip those when a rating was present.
+    const ratingRe = /\b\d(?:\.\d)?\s*\(\d[\d.,]*\s*[KkMm]?\)/g;
+    const hadRating = ratingRe.test(s);
+    ratingRe.lastIndex = 0;
+    s = s.replace(ratingRe, ' ');
+    if (hadRating) s = s.replace(/(?:\s*·\s*[^·]+)+\s*$/g, ' ');
+    s = s.replace(/(?:\s*Free\s+shipping)+\s*$/gi, ' ');
+    return s
+      .replace(/\s+/g, ' ')
+      .replace(/^[\s\-–—·|]+|[\s\-–—·|]+$/g, '')
+      .trim();
+  }
+
   function titleOf(c) {
     const imgAlt = (c.img.getAttribute('alt') || '').trim();
     if (imgAlt) return imgAlt;
@@ -152,14 +180,8 @@
     if (imgTitle) return imgTitle;
     const aTitle = (c.a.getAttribute('title') || '').trim();
     if (aTitle) return aTitle;
-    // Last resort: card text with price and "N sold" fragments removed.
-    return (c.a.textContent || '')
-      .replace(/(?:US\s*)?\$\s?[\d,]+(?:\.\d+)?/gi, ' ')
-      .replace(/\d+(?:\.\d+)?\s*%/g, ' ')
-      .replace(/[\d.,]+\s*[KkMm]?\+?\s*sold/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .replace(/^[\s\-–—·|]+|[\s\-–—·|]+$/g, '')
-      .trim();
+    // Last resort: card text with price, "N sold" and trailing UI fragments removed.
+    return cleanCardTitle(c.a.textContent || '');
   }
 
   function productIdOf(c) {
@@ -312,7 +334,7 @@
     const allItemLinks = document.querySelectorAll('a[href*="/item/"]').length;
     const lines = [];
     lines.push('=== AliExpress Results Exporter — DEBUG ===');
-    lines.push('exporter version: 1.2');
+    lines.push('exporter version: 1.3');
     lines.push('URL: ' + location.href);
     lines.push('a[href*="/item/"] total: ' + allItemLinks);
     lines.push('product cards (item link + <img>, deduped): ' + cs.length);
