@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Product Exporter
 // @namespace    rnavarro.aliexpress.product
-// @version      1.3
+// @version      1.4
 // @description  Copy an AliExpress product page (price, variants, shipping, specs, seller, description) as Markdown for pasting into a chat, or as JSON
 // @author       rnavarro
 // @match        https://www.aliexpress.com/item/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.3';
+  const VERSION = '1.4';
   // Together these must stay under the ~5 s a click keeps clipboard permission.
   const DESC_TIMEOUT_MS = 3000;
   const SHIPPING_WAIT_MS = 1200;
@@ -286,6 +286,54 @@
   // ---- output formats ------------------------------------------------------
   const cell = (v) => clean(v).replace(/\|/g, '\\|');
   const variantName = (v) => v.options.map(o => o.value).join(' / ') || 'single option';
+  const numPrice = (s) => { const m = String(s || '').replace(/,/g, '').match(/\d+(?:\.\d+)?/); return m ? parseFloat(m[0]) : null; };
+  const priceRange = (vs) => {
+    const ps = vs.map(v => numPrice(v.price)).filter(x => x != null);
+    if (!ps.length) return 'price unknown';
+    const lo = Math.min(...ps), hi = Math.max(...ps);
+    return lo === hi ? `$${lo.toFixed(2)}` : `$${lo.toFixed(2)}–$${hi.toFixed(2)}`;
+  };
+
+  // One line per value of the first option axis (usually Color), so the cheap/expensive
+  // options and what each includes are readable without scanning the full variant table.
+  function variantSummary(variants) {
+    const first = variants[0]?.options[0]?.name || 'Option';
+    const byFirst = new Map();
+    variants.forEach(v => {
+      const k = v.options[0]?.value || '(none)';
+      if (!byFirst.has(k)) byFirst.set(k, []);
+      byFirst.get(k).push(v);
+    });
+    const out = [`## Options by ${first}`, ''];
+    for (const [k, vs] of byFirst) {
+      const avail = vs.filter(v => v.available);
+      const secondName = vs[0]?.options[1]?.name;
+      let detail = '';
+      if (secondName) {
+        const bySecond = new Map();
+        avail.forEach(v => {
+          const k2 = v.options[1]?.value || '(none)';
+          if (!bySecond.has(k2)) bySecond.set(k2, []);
+          bySecond.get(k2).push(v);
+        });
+        detail = [...bySecond].map(([k2, vs2]) => `${k2} ${priceRange(vs2)}`).join(', ');
+      }
+      out.push(`- **${k}** — ${priceRange(vs)}${detail ? `; ${secondName}: ${detail}` : ''} (${avail.length}/${vs.length} variants available)`);
+    }
+    return out;
+  }
+
+  // Sort by option axis so the same Color/Magnification/Ships From groups sit together.
+  function sortedVariants(variants) {
+    return [...variants].sort((a, b) => {
+      const n = Math.max(a.options.length, b.options.length);
+      for (let i = 0; i < n; i++) {
+        const x = a.options[i]?.value || '', y = b.options[i]?.value || '';
+        if (x !== y) return x.localeCompare(y, undefined, { numeric: true });
+      }
+      return 0;
+    });
+  }
 
   function priceText(v) {
     let s = v.price || 'price unknown';
@@ -329,6 +377,9 @@
 
     if (sel) add('Price', priceText(sel) + (p.variants.length > 1 ? `, selected: ${variantName(sel)}` : ''));
     else if (p.variants.length) add('Price', 'no variant selected, see table');
+    if (sel && p.variants.length > 1) {
+      add('Selected', `${sel.options.map(o => `${o.name}=${o.value}`).join(' / ')} — ${priceText(sel)}${sel.available ? ` (${sel.stock} in stock)` : ' (unavailable)'}`);
+    }
     if (sel && p.variants.length === 1) add('Stock', sel.available ? sel.stock : 'unavailable');
     add('Promo', p.promo);
     add('Coupons', p.coupons.join('; '));
@@ -353,9 +404,11 @@
     }
     if (p.variants.length > 1) {
       const names = p.variants[0].options.map(o => o.name).join(' / ') || 'Option';
-      out.push('', '## Variants', '', `| ${cell(names)} | Price | List price | Stock |`, '| --- | --- | --- | --- |');
-      p.variants.forEach(v => out.push(
+      out.push('', ...variantSummary(p.variants), '', '## Variants', '', `| ${cell(names)} | Price | List price | Stock |`, '| --- | --- | --- | --- |');
+      sortedVariants(p.variants).forEach(v => out.push(
         `| ${cell(variantName(v))}${v.selected ? ' **(selected)**' : ''} | ${cell(v.price)} | ${cell(v.listPrice)} | ${v.available ? cell(v.stock) : 'unavailable'} |`));
+      const gone = p.variants.filter(v => !v.available).length;
+      if (gone) out.push('', `${gone} of ${p.variants.length} variants unavailable (shown above).`);
     }
     const photos = variantPhotos(p.variants);
     if (photos.length) {
