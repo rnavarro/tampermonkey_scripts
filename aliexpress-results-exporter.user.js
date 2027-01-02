@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Results Exporter
 // @namespace    rnavarro.aliexpress.results
-// @version      1.0
+// @version      1.1
 // @description  Copy the visible AliExpress product results (store all-items / search grid) as TSV or JSON, with a debug dump for cards the parser can't classify
 // @author       rnavarro
 // @match        https://www.aliexpress.com/store/*
@@ -22,10 +22,12 @@
   //   card      → a[href*="/item/"]        (one anchor per product)
   //   itemId    → /item/(\d+).html         (from the href path)
   //   productId → utlogmap.x_object_id      (canonical AliExpress product id, URL-encoded JSON)
-  //   title     → img[alt]                  (full, untruncated — the on-card text is line-clamped)
-  //   image     → img[src]
+  //   title     → img[alt] → img[title] → a[title] → card text (price/"sold" stripped)
+  //   image     → img.currentSrc → img[src] → img[data-src] → first srcset URL
   //   sold      → "N sold" text
   //   price     → decoded from the pdp_npi href param (gives both list + sale price)
+  //   badges    → experimental DOM text match on the card anchor (Free shipping, US stock,
+  //               Choice, Top Brand, …); AliExpress has no stable badge classes
 
   const ITEM_HREF = /\/item\/(\d+)\.html/;
 
@@ -49,9 +51,93 @@
     return m ? { currency: 'USD', price: Number(m[1].replace(/,/g, '')), priceList: null } : {};
   }
 
-  function logmap(a) {
-    try { return JSON.parse(decodeURIComponent(a.getAttribute('utlogmap') || '') || '{}'); }
+  function logmap(el) {
+    try { return JSON.parse(decodeURIComponent(el.getAttribute('utlogmap') || '') || '{}'); }
     catch (e) { return {}; }
+  }
+
+  function firstSrcsetUrl(s) {
+    if (!s) return '';
+    const first = s.split(',')[0].trim().split(/\s+/)[0];
+    return first || '';
+  }
+
+  function imageOf(img) {
+    return img.currentSrc ||
+      img.getAttribute('src') ||
+      img.getAttribute('data-src') ||
+      firstSrcsetUrl(img.getAttribute('srcset')) ||
+      '';
+  }
+
+  function titleOf(c) {
+    const imgAlt = (c.img.getAttribute('alt') || '').trim();
+    if (imgAlt) return imgAlt;
+    const imgTitle = (c.img.getAttribute('title') || '').trim();
+    if (imgTitle) return imgTitle;
+    const aTitle = (c.a.getAttribute('title') || '').trim();
+    if (aTitle) return aTitle;
+    // Last resort: card text with price and "N sold" fragments removed.
+    return (c.a.textContent || '')
+      .replace(/(?:US\s*)?\$\s?[\d,]+(?:\.\d+)?/gi, ' ')
+      .replace(/\d+(?:\.\d+)?\s*%/g, ' ')
+      .replace(/[\d.,]+\s*[KkMm]?\+?\s*sold/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/^[\s\-–—·|]+|[\s\-–—·|]+$/g, '')
+      .trim();
+  }
+
+  function productIdOf(c) {
+    const fromEl = (el) => {
+      const lm = logmap(el);
+      return lm.x_object_id || lm.prod || null;
+    };
+    const own = fromEl(c.a);
+    if (own) return own;
+    // Fallback: utlogmap on the anchor's closest ancestor / parent card element.
+    let p = c.a.parentElement;
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+      if (p.hasAttribute && p.hasAttribute('utlogmap')) {
+        const id = fromEl(p);
+        if (id) return id;
+      }
+      // A single utlogmap inside the parent card element; skip grid ancestors that
+      // hold many products' maps.
+      const hits = p.querySelectorAll ? p.querySelectorAll('[utlogmap]') : [];
+      if (hits.length === 1) {
+        const id = fromEl(hits[0]);
+        if (id) return id;
+      }
+    }
+    return null;
+  }
+
+  // Experimental: best-effort badge extraction by matching short leaf text inside the card.
+  // AliExpress exposes no stable class/attribute for these chips.
+  const BADGE_PATTERNS = [
+    [/^free\s+shipping$/i, 'Free shipping'],
+    [/^(?:ships?\s+from\s+us|us\s+stock)$/i, 'US stock'],
+    [/^(?:aliexpress\s+)?choice$/i, 'Choice'],
+    [/^top\s+brand$/i, 'Top Brand'],
+    [/^best\s*seller$/i, 'Best seller'],
+    [/^local\s+return$/i, 'Local return'],
+    [/^fast\s+delivery$/i, 'Fast delivery'],
+    [/^new\s+arrival$/i, 'New arrival']
+  ];
+
+  function badgesOf(c) {
+    const out = [], seen = new Set();
+    const title = titleOf(c);
+    const els = c.a.querySelectorAll('span, div, i, b, em, strong, p, li, s');
+    for (const el of els) {
+      if (el.children.length) continue;
+      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 40 || txt === title) continue;
+      for (const [re, label] of BADGE_PATTERNS) {
+        if (!seen.has(label) && re.test(txt)) { seen.add(label); out.push(label); }
+      }
+    }
+    return out.join(', ');
   }
 
   // A product card = an item link that actually holds a product image. Filters out stray
@@ -71,20 +157,20 @@
   }
 
   function parseCard(c) {
-    const lm = logmap(c.a);
-    const title = (c.img.getAttribute('alt') || '').trim();
+    const title = titleOf(c);
     const p = priceFromNpi(c.href) || priceFromText(c.a);
     const sold = c.a.textContent.match(/([\d.,]+\s*[KkMm]?\+?)\s*sold/)?.[1]?.trim() || '';
     return {
       itemId: c.itemId,
-      productId: lm.x_object_id || lm.prod || null,
+      productId: productIdOf(c),
       title,
       price: p.price ?? null,
       priceList: (p.priceList != null && p.priceList !== p.price) ? p.priceList : null,
       currency: p.currency || 'USD',
       sold,
+      badges: badgesOf(c),
       url: 'https://www.aliexpress.com/item/' + c.itemId + '.html',
-      image: c.img.getAttribute('src') || ''
+      image: imageOf(c.img)
     };
   }
 
@@ -108,11 +194,17 @@
   }
 
   // ---- output formats ------------------------------------------------------
-  const TSV_COLS = ['title', 'price', 'priceList', 'currency', 'sold', 'itemId', 'productId', 'url', 'image'];
+  const TSV_COLS = ['title', 'price', 'priceList', 'currency', 'sold', 'badges', 'itemId', 'productId', 'url', 'image'];
   const cell = (v) => (v == null ? '' : String(v)).replace(/[\t\r\n]+/g, ' ').trim();
 
   function toTSV({ meta, products }) {
-    const head = `# aliexpress · store ${meta.storeId ?? '-'} "${meta.storeName ?? ''}"` +
+    const path = location.pathname;
+    const scope = path.startsWith('/w/')
+      ? 'search'
+      : (path.startsWith('/store/')
+        ? `store ${meta.storeId ?? '-'} "${meta.storeName ?? ''}"`
+        : (meta.storeId ? `store ${meta.storeId} "${meta.storeName ?? ''}"` : 'search'));
+    const head = `# aliexpress · ${scope}` +
       (meta.query ? ` · query "${meta.query}"` : '') +
       (meta.sort ? ` · sort ${meta.sort}` : '') +
       ` · ${meta.count} products`;
@@ -128,9 +220,10 @@
     cs.forEach((c, idx) => {
       const p = parseCard(c);
       const issues = [];
-      if (!p.title) issues.push('empty title (img[alt] missing)');
+      if (!p.title) issues.push('empty title (all title fallbacks empty)');
       if (p.price == null) issues.push('no price (no pdp_npi bare-number field and no $ in text)');
-      if (!p.productId) issues.push('no productId (utlogmap.x_object_id missing)');
+      if (!p.productId) issues.push('no productId (utlogmap.x_object_id missing on anchor and parent card)');
+      if (!p.image) issues.push('empty image (currentSrc/src/data-src/srcset all empty)');
       if (issues.length) {
         let html = c.a.outerHTML;
         if (html.length > 5000) html = html.slice(0, 5000) + `\n<!-- …truncated ${c.a.outerHTML.length - 5000} chars… -->`;
@@ -140,11 +233,11 @@
     const allItemLinks = document.querySelectorAll('a[href*="/item/"]').length;
     const lines = [];
     lines.push('=== AliExpress Results Exporter — DEBUG ===');
-    lines.push('exporter version: 1.0');
+    lines.push('exporter version: 1.1');
     lines.push('URL: ' + location.href);
     lines.push('a[href*="/item/"] total: ' + allItemLinks);
     lines.push('product cards (item link + <img>, deduped): ' + cs.length);
-    lines.push('flagged (missing title/price/productId): ' + flagged.length);
+    lines.push('flagged (missing title/price/productId/image): ' + flagged.length);
     lines.push('');
     flagged.slice(0, 25).forEach((f, i) => {
       lines.push(`--- [${i + 1}] card #${f.idx} · itemId=${f.itemId} ---`);
@@ -153,7 +246,7 @@
       lines.push(f.html);
       lines.push('');
     });
-    if (!flagged.length) lines.push('No anomalies — every card parsed with title, price and productId.');
+    if (!flagged.length) lines.push('No anomalies — every card parsed with title, price, productId and image.');
     return { text: lines.join('\n'), flaggedCount: flagged.length, total: cs.length };
   }
 
