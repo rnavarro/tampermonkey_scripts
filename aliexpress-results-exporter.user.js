@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Results Exporter
 // @namespace    rnavarro.aliexpress.results
-// @version      1.3
+// @version      1.4
 // @description  Copy the visible AliExpress product results (store all-items / search grid) as TSV or JSON, with a debug dump for cards the parser can't classify
 // @author       rnavarro
 // @match        https://www.aliexpress.com/store/*
@@ -145,6 +145,36 @@
       '';
   }
 
+  // A trailing "· <tag>" segment that is a spec/material/colour/brand tag rather
+  // than part of the product title (e.g. "· High Definition · Metal", "· 4K UHD").
+  const SPEC_TAG_RE = /^(?:high\s+definition|full\s+hd|hd|fhd|uhd|4k|8k|1080p|720p|metal|metallic|aluminum|aluminium|stainless\s+steel|steel|iron|plastic|abs|silicone|leather|pu\s+leather|cotton|nylon|polyester|wool|wooden|wood|glass|ceramic|rubber|carbon\s+fiber|titanium|portable|foldable|lightweight|compact|mini|small|large|heavy\s+duty|waterproof|water\s+resistant|dustproof|shockproof|wireless|wired|bluetooth|wifi|smart|led|lcd|oled|usb(?:\s*c)?|type[\s-]?c|rechargeable|gaming|rgb|3d|noise\s+cancell?ing|noise\s+cancellation|pink|black|white|red|blue|green|yellow|purple|orange|grey|gray|silver|gold|rose\s+gold|beige|brown|clear|transparent|multicolor|colorful|sale|superdeals?)\b|(?:\d+(?:\.\d+)?\s*(?:x|mm|cm|m|in|inch|inches|w|v|mah|gb|tb|pcs?|pack))\b/i;
+  const COMMON_CAPS = new Set(['USB', 'HDMI', 'LED', 'LCD', 'OLED', 'TV', 'PC', 'GPS', 'SIM', 'SD', 'TF', 'AUX', 'RGB', 'UHD', 'FHD', 'HD', 'QC', 'PD', 'DIY', 'OEM', 'ODM', 'IOS', 'APP']);
+
+  function looksLikeTailTag(seg) {
+    const t = String(seg || '').trim();
+    if (!t || t.length > 28) return false;
+    if (SPEC_TAG_RE.test(t)) return true;
+    // Brand-like short token: all caps / digits (KUAIQU) or a model code.
+    if (/^[A-Z0-9][A-Z0-9&+\-]{2,}$/.test(t) && /[A-Z]/.test(t)) return true;
+    return false;
+  }
+
+  // Strip a trailing brand word: an all-caps brand token, or a word repeated from
+  // earlier in the title (e.g. "KUAIQU Headphones KUAIQU").
+  function stripTrailingBrandWord(s) {
+    const m = s.match(/\s+([A-Za-z][A-Za-z0-9&+\-]{2,})$/);
+    if (!m) return s;
+    const word = m[1];
+    const before = s.slice(0, m.index).trim();
+    if (!before) return s;
+    const firstWord = (before.match(/^([A-Za-z][A-Za-z0-9&+\-]*)/) || [])[1] || '';
+    const isDup = before.toLowerCase().split(/[^a-z0-9&+-]+/).includes(word.toLowerCase());
+    const allCapsBrand = word.length >= 4 && word === word.toUpperCase() && /[A-Z]/.test(word) && !COMMON_CAPS.has(word);
+    const dupBrand = isDup && (word.toLowerCase() === firstWord.toLowerCase() || allCapsBrand);
+    if (allCapsBrand || dupBrand) return before;
+    return s;
+  }
+
   // Card text includes trailing UI chrome (promo, shipping, rating and spec chips)
   // after the real product title. Strip that tail without touching the title itself.
   function cleanCardTitle(raw) {
@@ -159,14 +189,21 @@
       .replace(/See\s+preview/gi, ' ')
       .replace(/Similar\s+items/gi, ' ')
       .replace(/with\s+no\s+interest/gi, ' ');
-    // Rating chips such as 4.9(73) or 5(1.2K). Spec fragments (· Portable · Metal)
-    // sit beside the rating; only strip those when a rating was present.
-    const ratingRe = /\b\d(?:\.\d)?\s*\(\d[\d.,]*\s*[KkMm]?\)/g;
-    const hadRating = ratingRe.test(s);
-    ratingRe.lastIndex = 0;
-    s = s.replace(ratingRe, ' ');
-    if (hadRating) s = s.replace(/(?:\s*·\s*[^·]+)+\s*$/g, ' ');
+    // Rating chips such as 4.9(73) or 5(1.2K).
+    s = s.replace(/\b\d(?:\.\d)?\s*\(\d[\d.,]*\s*[KkMm]?\)/g, ' ');
+    // Strip trailing "· <spec/brand>" segments starting at the first tag-like segment,
+    // while keeping earlier "·" separators that belong to the real title.
+    s = s.replace(/\s*·\s*$/, '');
+    const parts = s.split(/\s*·\s*/);
+    if (parts.length > 1) {
+      let cut = parts.length;
+      for (let i = 1; i < parts.length; i++) {
+        if (looksLikeTailTag(parts[i])) { cut = i; break; }
+      }
+      if (cut < parts.length) s = parts.slice(0, cut).join(' · ');
+    }
     s = s.replace(/(?:\s*Free\s+shipping)+\s*$/gi, ' ');
+    s = stripTrailingBrandWord(s.replace(/\s+/g, ' ').trim());
     return s
       .replace(/\s+/g, ' ')
       .replace(/^[\s\-–—·|]+|[\s\-–—·|]+$/g, '')
@@ -223,6 +260,12 @@
     [/^best\s*seller$/i, 'Best seller'],
     [/^local\s+return$/i, 'Local return'],
     [/^fast\s+delivery$/i, 'Fast delivery'],
+    [/^fastest\s+delivery(?:\s+in\s+(\d+)\s+days?)?$/i, (m) => m[1] ? `Fastest delivery in ${m[1]} days` : 'Fastest delivery'],
+    [/^lowest\s+price\s+in\s+90\s+days$/i, 'Lowest price in 90 days'],
+    [/^super\s*deals?$/i, 'SuperDeals'],
+    [/^sale$/i, 'Sale'],
+    [/\bwith\s+no\s+interest\b/i, 'Installment'],
+    [/^save\s+(?:US\s*)?\$\s?([\d,.]+)/i, (m) => `Save $${m[1]}`],
     [/^new\s+arrival$/i, 'New arrival']
   ];
 
@@ -233,9 +276,12 @@
     for (const el of els) {
       if (el.children.length) continue;
       const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!txt || txt.length > 40 || txt === title) continue;
+      if (!txt || txt.length > 60 || txt === title) continue;
       for (const [re, label] of BADGE_PATTERNS) {
-        if (!seen.has(label) && re.test(txt)) { seen.add(label); out.push(label); }
+        const m = txt.match(re);
+        if (!m) continue;
+        const tag = typeof label === 'function' ? label(m) : label;
+        if (!seen.has(tag)) { seen.add(tag); out.push(tag); }
       }
     }
     return out.join(', ');
@@ -334,7 +380,7 @@
     const allItemLinks = document.querySelectorAll('a[href*="/item/"]').length;
     const lines = [];
     lines.push('=== AliExpress Results Exporter — DEBUG ===');
-    lines.push('exporter version: 1.3');
+    lines.push('exporter version: 1.4');
     lines.push('URL: ' + location.href);
     lines.push('a[href*="/item/"] total: ' + allItemLinks);
     lines.push('product cards (item link + <img>, deduped): ' + cs.length);
