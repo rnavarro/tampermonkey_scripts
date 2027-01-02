@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Results Exporter
 // @namespace    rnavarro.aliexpress.results
-// @version      1.4
+// @version      1.5
 // @description  Copy the visible AliExpress product results (store all-items / search grid) as TSV or JSON, with a debug dump for cards the parser can't classify
 // @author       rnavarro
 // @match        https://www.aliexpress.com/store/*
@@ -28,7 +28,8 @@
   //   sold      → "N sold" text
   //   price     → decoded from the pdp_npi href param (gives both list + sale price)
   //   badges    → experimental DOM text match on the card anchor (Free shipping, US stock,
-  //               Choice, Top Brand, …); AliExpress has no stable badge classes
+  //               Top Brand, …), plus attribute/class detection for the Choice badge
+  //               (img alt/title, aria-label, title, class names matching /choice/i)
 
   const ITEM_HREF = /\/item\/(\d+)\.html/;
 
@@ -269,8 +270,19 @@
     [/^new\s+arrival$/i, 'New arrival']
   ];
 
+  // Nearest ancestor that still represents a single product card (stops before the grid).
+  function badgeCardRoot(c) {
+    let root = c.a, p = c.a.parentElement;
+    for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
+      if (p.querySelectorAll('a[href*="/item/"]').length > 1) break;
+      root = p;
+    }
+    return root;
+  }
+
   function badgesOf(c) {
     const out = [], seen = new Set();
+    const add = (tag) => { if (!seen.has(tag)) { seen.add(tag); out.push(tag); } };
     const title = titleOf(c);
     const els = c.a.querySelectorAll('span, div, i, b, em, strong, p, li, s');
     for (const el of els) {
@@ -280,9 +292,21 @@
       for (const [re, label] of BADGE_PATTERNS) {
         const m = txt.match(re);
         if (!m) continue;
-        const tag = typeof label === 'function' ? label(m) : label;
-        if (!seen.has(tag)) { seen.add(tag); out.push(tag); }
+        add(typeof label === 'function' ? label(m) : label);
       }
+    }
+    // Choice is usually an icon rather than text: check attributes and class names on the
+    // anchor and its card ancestors/descendants. Skip values that are the product title.
+    const root = badgeCardRoot(c);
+    const nodes = [root, ...root.querySelectorAll('*')];
+    if (!nodes.includes(c.a)) nodes.push(c.a);
+    for (const el of nodes) {
+      for (const attr of ['alt', 'title', 'aria-label']) {
+        const val = (el.getAttribute(attr) || '').replace(/\s+/g, ' ').trim();
+        if (val && val !== title && /\bchoice\b/i.test(val)) add('Choice');
+      }
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (cls && /choice/i.test(cls)) add('Choice');
     }
     return out.join(', ');
   }
@@ -380,7 +404,7 @@
     const allItemLinks = document.querySelectorAll('a[href*="/item/"]').length;
     const lines = [];
     lines.push('=== AliExpress Results Exporter — DEBUG ===');
-    lines.push('exporter version: 1.4');
+    lines.push('exporter version: 1.5');
     lines.push('URL: ' + location.href);
     lines.push('a[href*="/item/"] total: ' + allItemLinks);
     lines.push('product cards (item link + <img>, deduped): ' + cs.length);
