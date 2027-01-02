@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Results Exporter
 // @namespace    rnavarro.aliexpress.results
-// @version      1.1
+// @version      1.2
 // @description  Copy the visible AliExpress product results (store all-items / search grid) as TSV or JSON, with a debug dump for cards the parser can't classify
 // @author       rnavarro
 // @match        https://www.aliexpress.com/store/*
@@ -21,7 +21,8 @@
   // inline styles), so every selector below anchors on structural / attribute signals:
   //   card      → a[href*="/item/"]        (one anchor per product)
   //   itemId    → /item/(\d+).html         (from the href path)
-  //   productId → utlogmap.x_object_id      (canonical AliExpress product id, URL-encoded JSON)
+  //   productId → utlogmap/logmap/data-* JSON or direct data-* id attribute on the anchor /
+  //               ancestor card; falls back to the URL itemId (AliExpress productId == itemId)
   //   title     → img[alt] → img[title] → a[title] → card text (price/"sold" stripped)
   //   image     → img.currentSrc → img[src] → img[data-src] → first srcset URL
   //   sold      → "N sold" text
@@ -51,9 +52,83 @@
     return m ? { currency: 'USD', price: Number(m[1].replace(/,/g, '')), priceList: null } : {};
   }
 
-  function logmap(el) {
-    try { return JSON.parse(decodeURIComponent(el.getAttribute('utlogmap') || '') || '{}'); }
-    catch (e) { return {}; }
+  // Parse a possibly URL-encoded (or double-encoded) JSON attribute value.
+  function parseJsonish(raw) {
+    if (!raw) return null;
+    const tries = [raw];
+    try { tries.push(decodeURIComponent(raw)); } catch (e) {}
+    try { tries.push(decodeURIComponent(decodeURIComponent(raw))); } catch (e) {}
+    for (const s of tries) {
+      const t = s.trim();
+      if (!t) continue;
+      try {
+        let v = JSON.parse(t);
+        if (typeof v === 'string' && v.trim().startsWith('{')) {
+          try { v = JSON.parse(v); } catch (e) {}
+        }
+        if (v && typeof v === 'object') return v;
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  const LOGMAP_KEYS = ['x_object_id', 'productId', 'product_id', 'productid', 'itemId', 'item_id', 'itemid', 'prod'];
+  const ID_RE = /^\d{6,}$/;
+  const DIRECT_ID_ATTR = /^(?:data-)?(?:product|item|prod)[-_]?id$/i;
+
+  function idFromLogmapObject(obj, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 3) return null;
+    for (const k of LOGMAP_KEYS) {
+      const v = obj[k];
+      if (v != null && ID_RE.test(String(v).trim())) return String(v).trim();
+    }
+    for (const v of Object.values(obj)) {
+      if (v && typeof v === 'object') {
+        const nested = idFromLogmapObject(v, depth + 1);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  }
+
+  function idFromLogmapString(raw) {
+    if (!raw) return null;
+    const obj = parseJsonish(raw);
+    if (obj) {
+      const id = idFromLogmapObject(obj, 0);
+      if (id) return id;
+    }
+    // Encoded / malformed JSON still often contains the key in plain text.
+    let s = raw; try { s = decodeURIComponent(raw); } catch (e) {}
+    const m = s.match(/["']?(?:x_object_id|product_?id|item_?id|prod)["']?\s*[:=]\s*["']?(\d{6,})/i);
+    return m ? m[1] : null;
+  }
+
+  function productIdFromAttrs(el) {
+    if (!el || !el.attributes) return null;
+    for (const attr of el.attributes) {
+      const name = attr.name;
+      const val = (attr.value || '').trim();
+      if (!val) continue;
+      if (/logmap/i.test(name)) {
+        const id = idFromLogmapString(val);
+        if (id) return id;
+        continue;
+      }
+      if (DIRECT_ID_ATTR.test(name) && ID_RE.test(val)) return val;
+      if (name.startsWith('data-') && (val.startsWith('{') || /%7B/i.test(val) || /logmap/i.test(val))) {
+        const id = idFromLogmapString(val);
+        if (id) return id;
+      }
+    }
+    return null;
+  }
+
+  function productIdFromText(el) {
+    if (!el) return null;
+    const text = el.textContent || '';
+    const m = text.match(/["']?(?:x_object_id|product_?id|item_?id)["']?\s*[:=]\s*["']?(\d{6,})/i);
+    return m ? m[1] : null;
   }
 
   function firstSrcsetUrl(s) {
@@ -88,28 +163,32 @@
   }
 
   function productIdOf(c) {
-    const fromEl = (el) => {
-      const lm = logmap(el);
-      return lm.x_object_id || lm.prod || null;
-    };
-    const own = fromEl(c.a);
+    // 1. Anchor attributes: utlogmap / logmap / data-* JSON or direct data-product-id etc.
+    const own = productIdFromAttrs(c.a);
     if (own) return own;
-    // Fallback: utlogmap on the anchor's closest ancestor / parent card element.
+    // 2. Same signals on the closest ancestor / parent card element (up to 4 levels).
     let p = c.a.parentElement;
     for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
-      if (p.hasAttribute && p.hasAttribute('utlogmap')) {
-        const id = fromEl(p);
-        if (id) return id;
-      }
-      // A single utlogmap inside the parent card element; skip grid ancestors that
-      // hold many products' maps.
-      const hits = p.querySelectorAll ? p.querySelectorAll('[utlogmap]') : [];
+      const fromParent = productIdFromAttrs(p);
+      if (fromParent) return fromParent;
+      // A single logmap/id attribute inside the parent card element; skip grid ancestors
+      // that hold many products' maps.
+      const hits = p.querySelectorAll
+        ? p.querySelectorAll('[utlogmap],[logmap],[data-utlogmap],[data-logmap],[data-product-id],[data-productid],[data-item-id],[data-itemid]')
+        : [];
       if (hits.length === 1) {
-        const id = fromEl(hits[0]);
+        const id = productIdFromAttrs(hits[0]);
         if (id) return id;
       }
     }
-    return null;
+    // 3. Product id embedded in the link URL query or card text.
+    const fromHref = (c.href || '').match(/[?&](?:product_?id|item_?id)=(\d{6,})/i);
+    if (fromHref) return fromHref[1];
+    const fromText = productIdFromText(c.a);
+    if (fromText) return fromText;
+    // 4. Fallback: AliExpress productId equals the numeric itemId in the /item/<id>.html URL,
+    //    so the productId column is never blank even when the page drops utlogmap entirely.
+    return c.itemId || null;
   }
 
   // Experimental: best-effort badge extraction by matching short leaf text inside the card.
@@ -222,7 +301,7 @@
       const issues = [];
       if (!p.title) issues.push('empty title (all title fallbacks empty)');
       if (p.price == null) issues.push('no price (no pdp_npi bare-number field and no $ in text)');
-      if (!p.productId) issues.push('no productId (utlogmap.x_object_id missing on anchor and parent card)');
+      if (!p.productId) issues.push('no productId (no logmap/data-* id or itemId fallback)');
       if (!p.image) issues.push('empty image (currentSrc/src/data-src/srcset all empty)');
       if (issues.length) {
         let html = c.a.outerHTML;
@@ -233,7 +312,7 @@
     const allItemLinks = document.querySelectorAll('a[href*="/item/"]').length;
     const lines = [];
     lines.push('=== AliExpress Results Exporter — DEBUG ===');
-    lines.push('exporter version: 1.1');
+    lines.push('exporter version: 1.2');
     lines.push('URL: ' + location.href);
     lines.push('a[href*="/item/"] total: ' + allItemLinks);
     lines.push('product cards (item link + <img>, deduped): ' + cs.length);
