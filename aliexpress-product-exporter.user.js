@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress Product Exporter
 // @namespace    rnavarro.aliexpress.product
-// @version      1.4
+// @version      1.5
 // @description  Copy an AliExpress product page (price, variants, shipping, specs, seller, description) as Markdown for pasting into a chat, or as JSON
 // @author       rnavarro
 // @match        https://www.aliexpress.com/item/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.4';
+  const VERSION = '1.5';
   // Together these must stay under the ~5 s a click keeps clipboard permission.
   const DESC_TIMEOUT_MS = 3000;
   const SHIPPING_WAIT_MS = 1200;
@@ -298,27 +298,43 @@
   // options and what each includes are readable without scanning the full variant table.
   function variantSummary(variants) {
     const first = variants[0]?.options[0]?.name || 'Option';
+    const shipIdx = variants[0]?.options.findIndex(o => /^ships?\s*from$/i.test(o.name)) ?? -1;
+    const shipName = shipIdx >= 0 ? variants[0].options[shipIdx].name : null;
+    const isUS = (v) => /^(united states|us|usa)$/i.test(v.options[shipIdx]?.value || '');
     const byFirst = new Map();
     variants.forEach(v => {
       const k = v.options[0]?.value || '(none)';
       if (!byFirst.has(k)) byFirst.set(k, []);
       byFirst.get(k).push(v);
     });
+    const groupBySecond = (list) => {
+      const m = new Map();
+      list.forEach(v => {
+        const k2 = v.options[1]?.value || '(none)';
+        if (!m.has(k2)) m.set(k2, []);
+        m.get(k2).push(v);
+      });
+      return m;
+    };
     const out = [`## Options by ${first}`, ''];
     for (const [k, vs] of byFirst) {
       const avail = vs.filter(v => v.available);
       const secondName = vs[0]?.options[1]?.name;
-      let detail = '';
-      if (secondName) {
-        const bySecond = new Map();
-        avail.forEach(v => {
-          const k2 = v.options[1]?.value || '(none)';
-          if (!bySecond.has(k2)) bySecond.set(k2, []);
-          bySecond.get(k2).push(v);
-        });
-        detail = [...bySecond].map(([k2, vs2]) => `${k2} ${priceRange(vs2)}`).join(', ');
+      const detail = secondName
+        ? [...groupBySecond(avail)].map(([k2, vs2]) => `${k2} ${priceRange(vs2)}`).join(', ')
+        : '';
+      // The main range spans every Ships From location, so add a compact US-only price hint.
+      let usHint = '';
+      if (shipIdx > 0) {
+        const usAvail = avail.filter(isUS);
+        if (usAvail.length && usAvail.length < vs.length) {
+          const usDetail = secondName && secondName !== shipName
+            ? [...groupBySecond(usAvail)].map(([k2, vs2]) => `${k2} ${priceRange(vs2)}`).join(', ')
+            : priceRange(usAvail);
+          usHint = ` (US: ${usDetail})`;
+        }
       }
-      out.push(`- **${k}** — ${priceRange(vs)}${detail ? `; ${secondName}: ${detail}` : ''} (${avail.length}/${vs.length} variants available)`);
+      out.push(`- **${k}** — ${priceRange(vs)}${usHint}${detail ? `; ${secondName}: ${detail}` : ''} (${avail.length}/${vs.length} variants available)`);
     }
     return out;
   }
@@ -378,7 +394,13 @@
     if (sel) add('Price', priceText(sel) + (p.variants.length > 1 ? `, selected: ${variantName(sel)}` : ''));
     else if (p.variants.length) add('Price', 'no variant selected, see table');
     if (sel && p.variants.length > 1) {
-      add('Selected', `${sel.options.map(o => `${o.name}=${o.value}`).join(' / ')} — ${priceText(sel)}${sel.available ? ` (${sel.stock} in stock)` : ' (unavailable)'}`);
+      const selParts = [sel.price || 'price unknown'];
+      if (sel.listPrice && sel.listPrice !== sel.price) {
+        selParts.push(`list ${sel.listPrice}`);
+        if (sel.discount) selParts.push(sel.discount);
+      }
+      selParts.push(sel.available ? `${sel.stock} in stock` : 'unavailable');
+      add('Selected', `${sel.options.map(o => `${o.name}=${o.value}`).join(' / ')} — ${selParts.join(', ')}`);
     }
     if (sel && p.variants.length === 1) add('Stock', sel.available ? sel.stock : 'unavailable');
     add('Promo', p.promo);
